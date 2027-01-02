@@ -3186,10 +3186,11 @@ func recordBatchStatuses(resp *order.CancelBatchResponse, succeeded map[string]b
 // pool admits the listing sooner. The spot and margin replies report each cancelled order's status, while the futures
 // and options endpoints only confirm that a symbol's orders were cancelled; errors of individual symbols are returned
 // together after every symbol has been tried. When the open USDⓈ-M or COIN-M orders or algo orders cannot be listed,
-// it tries to cancel those of each enabled pair, and returns the listing's error too. A margin request without a margin
-// type covers the cross margin account and every isolated one. As Binance cancels a symbol's orders whatever their side,
-// type and time in force, a request naming one of these is refused, and so is one naming an order ID, a client order ID
-// or a margin type the asset's orders do not take
+// it tries to cancel those of each enabled pair, and returns the listing's error too. It can also cancel an order placed
+// on either of these markets while it runs. A margin request without a margin type covers the cross margin account and
+// every isolated one. As Binance cancels a symbol's orders whatever their side, type and time in force, a request naming
+// one of these is refused, and so is one naming an order ID, a client order ID or a margin type the asset's orders do
+// not take
 func (e *Exchange) CancelAllOrders(ctx context.Context, req *order.Cancel) (order.CancelAllResponse, error) {
 	if err := req.Validate(req.NoOrderID()); err != nil {
 		return order.CancelAllResponse{}, err
@@ -3418,8 +3419,8 @@ type cancelPairError struct{ error }
 
 func (e cancelPairError) Unwrap() error { return e.error }
 
-// cancelAllPairError returns the error of cancelling every open spot or margin order of a pair, or nil when Binance
-// rejected the request because the pair had no open order left to cancel
+// cancelAllPairError returns the error of cancelling every open spot, margin or futures order of a pair, or nil when
+// Binance rejected the request because the pair had no open order left to cancel
 func cancelAllPairError(p currency.Pair, err error) error {
 	if isUnknownOrder(err) {
 		return nil
@@ -3443,19 +3444,20 @@ func (e *Exchange) cancelAllPairs(a asset.Item, kind string, symbols []string, l
 }
 
 // cancelAllUSDTMarginedOrders cancels the open orders and open algo orders of pair, or of every symbol with orders of
-// either kind open
+// either kind open. The algo orders are listed first: if one triggers between the listings, the ordinary order that it
+// places is in the second
 func (e *Exchange) cancelAllUSDTMarginedOrders(ctx context.Context, pair currency.Pair) error {
 	orderPairs, algoPairs := currency.Pairs{pair}, currency.Pairs{pair}
 	var ordersErr, algoErr error
 	if pair.IsEmpty() {
-		var open []USDTMarginedFuturesOrderResponse
-		ordersErr = e.sendOnShare(ctx, usdtMarginedFuturesCancelAllListingRate, usdtMarginedFuturesGetAllOpenOrdersRate, func(ctx context.Context, f request.EndpointLimit) (err error) {
-			open, err = e.usdtMarginedFuturesAllAccountOpenOrdersAtRate(ctx, currency.EMPTYPAIR, f)
-			return err
-		})
 		var openAlgo []USDTMarginedFuturesAlgoOrderResponse
 		algoErr = e.sendOnShare(ctx, usdtMarginedFuturesCancelAllListingRate, usdtMarginedFuturesOpenAlgoOrdersAllRate, func(ctx context.Context, f request.EndpointLimit) (err error) {
 			openAlgo, err = e.usdtMarginedFuturesCurrentAllAlgoOpenOrdersAtRate(ctx, "", currency.EMPTYPAIR, 0, f)
+			return err
+		})
+		var open []USDTMarginedFuturesOrderResponse
+		ordersErr = e.sendOnShare(ctx, usdtMarginedFuturesCancelAllListingRate, usdtMarginedFuturesGetAllOpenOrdersRate, func(ctx context.Context, f request.EndpointLimit) (err error) {
+			open, err = e.usdtMarginedFuturesAllAccountOpenOrdersAtRate(ctx, currency.EMPTYPAIR, f)
 			return err
 		})
 		var symbols, algoSymbols []string
@@ -3468,34 +3470,24 @@ func (e *Exchange) cancelAllUSDTMarginedOrders(ctx context.Context, pair currenc
 		orderPairs, ordersErr = e.cancelAllPairs(asset.USDTMarginedFutures, "orders", symbols, ordersErr)
 		algoPairs, algoErr = e.cancelAllPairs(asset.USDTMarginedFutures, "algo orders", algoSymbols, algoErr)
 	}
-	errs := common.AppendError(ordersErr, algoErr)
-	for _, p := range orderPairs {
-		if err := e.USDTMarginedFuturesCancelAllOpenOrders(ctx, p); err != nil {
-			errs = common.AppendError(errs, fmt.Errorf("error cancelling %s orders: %w", p, err))
-		}
-	}
-	for _, p := range algoPairs {
-		if err := e.USDTMarginedFuturesCancelAllAlgoOpenOrders(ctx, p); err != nil {
-			errs = common.AppendError(errs, fmt.Errorf("error cancelling %s algo orders: %w", p, err))
-		}
-	}
-	return errs
+	return cancelFuturesPairs(ctx, orderPairs, algoPairs, common.AppendError(ordersErr, algoErr), e.USDTMarginedFuturesCancelAllOpenOrders, e.USDTMarginedFuturesCancelAllAlgoOpenOrders)
 }
 
 // cancelAllCoinMarginedOrders cancels the open orders and open algo orders of pair, or of every symbol with orders of
-// either kind open
+// either kind open. The algo orders are listed first: if one triggers between the listings, the ordinary order that it
+// places is in the second
 func (e *Exchange) cancelAllCoinMarginedOrders(ctx context.Context, pair currency.Pair) error {
 	orderPairs, algoPairs := currency.Pairs{pair}, currency.Pairs{pair}
 	var ordersErr, algoErr error
 	if pair.IsEmpty() {
-		var open []CoinMarginedFuturesOrderDetailResponse
-		ordersErr = e.sendOnShare(ctx, coinMarginedFuturesCancelAllListingRate, coinMarginedFuturesGetAllOpenOrdersRate, func(ctx context.Context, f request.EndpointLimit) (err error) {
-			open, err = e.getFuturesAllOpenOrders(ctx, currency.EMPTYPAIR, currency.EMPTYCODE, f)
-			return err
-		})
 		var openAlgo []USDTMarginedFuturesAlgoOrderResponse
 		algoErr = e.sendOnShare(ctx, coinMarginedFuturesCancelAllListingRate, coinMarginedFuturesOpenAlgoOrdersAllRate, func(ctx context.Context, f request.EndpointLimit) (err error) {
 			openAlgo, err = e.futuresCurrentAllAlgoOpenOrders(ctx, "", currency.EMPTYPAIR, 0, f)
+			return err
+		})
+		var open []CoinMarginedFuturesOrderDetailResponse
+		ordersErr = e.sendOnShare(ctx, coinMarginedFuturesCancelAllListingRate, coinMarginedFuturesGetAllOpenOrdersRate, func(ctx context.Context, f request.EndpointLimit) (err error) {
+			open, err = e.getFuturesAllOpenOrders(ctx, currency.EMPTYPAIR, currency.EMPTYCODE, f)
 			return err
 		})
 		var symbols, algoSymbols []string
@@ -3508,15 +3500,30 @@ func (e *Exchange) cancelAllCoinMarginedOrders(ctx context.Context, pair currenc
 		orderPairs, ordersErr = e.cancelAllPairs(asset.CoinMarginedFutures, "orders", symbols, ordersErr)
 		algoPairs, algoErr = e.cancelAllPairs(asset.CoinMarginedFutures, "algo orders", algoSymbols, algoErr)
 	}
-	errs := common.AppendError(ordersErr, algoErr)
+	cancelOrders := func(ctx context.Context, p currency.Pair) error {
+		_, err := e.CoinMarginedFuturesCancelAllOpenOrders(ctx, p)
+		return err
+	}
+	return cancelFuturesPairs(ctx, orderPairs, algoPairs, common.AppendError(ordersErr, algoErr), cancelOrders, e.CoinMarginedFuturesCancelAllAlgoOpenOrders)
+}
+
+// cancelFuturesPairs cancels the open orders of orderPairs, then the open algo orders of algoPairs, and adds any errors
+// to errs. An algo order that triggers before its cancellation places an ordinary one, so the open orders of algoPairs
+// are cancelled too, at the end, where that holds up no other cancellation
+func cancelFuturesPairs(ctx context.Context, orderPairs, algoPairs currency.Pairs, errs error, cancelOrders, cancelAlgoOrders func(context.Context, currency.Pair) error) error {
 	for _, p := range orderPairs {
-		if _, err := e.CoinMarginedFuturesCancelAllOpenOrders(ctx, p); err != nil {
-			errs = common.AppendError(errs, fmt.Errorf("error cancelling %s orders: %w", p, err))
+		if err := cancelOrders(ctx, p); err != nil {
+			errs = common.AppendError(errs, cancelAllPairError(p, err))
 		}
 	}
 	for _, p := range algoPairs {
-		if err := e.CoinMarginedFuturesCancelAllAlgoOpenOrders(ctx, p); err != nil {
+		if err := cancelAlgoOrders(ctx, p); err != nil {
 			errs = common.AppendError(errs, fmt.Errorf("error cancelling %s algo orders: %w", p, err))
+		}
+	}
+	for _, p := range algoPairs {
+		if err := cancelOrders(ctx, p); err != nil {
+			errs = common.AppendError(errs, cancelAllPairError(p, err))
 		}
 	}
 	return errs

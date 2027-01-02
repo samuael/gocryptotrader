@@ -8767,6 +8767,9 @@ func TestCancelAllOrders(t *testing.T) {
 				for k := range replies {
 					exp[k] = 1
 				}
+				// Once more after the symbol's algo orders
+				exp["DELETE /fapi/v1/allOpenOrders"]++
+				exp["DELETE /dapi/v1/allOpenOrders"]++
 				mu.Lock()
 				defer mu.Unlock()
 				assert.Equal(t, exp, sent, "CancelAllOrders should list and cancel every symbol's open orders")
@@ -8776,18 +8779,19 @@ func TestCancelAllOrders(t *testing.T) {
 
 	t.Run("COIN-M algo order symbols", func(t *testing.T) {
 		t.Parallel()
-		// A cancellation of every COIN-M symbol's orders cancels the algo orders of a symbol with no open orders, and no
-		// algo orders of a symbol it has none of
+		// A cancellation of every COIN-M symbol's orders cancels the algo orders of a symbol with no open orders, then any
+		// order that one of them has placed, and no algo orders of a symbol it has none of
 		const allCancelled = `{"code":200,"msg":"The operation of cancel all open order is done."}`
 		ex, sent := newCancelStepsExchange(t, []cancelStep{
-			{http.MethodGet, "/dapi/v1/openOrders", map[string]string{"symbol": ""}, `[{"symbol":"BTCUSD_PERP","orderId":1573346962}]`},
 			{http.MethodGet, "/dapi/v1/openAlgoOrders", map[string]string{"symbol": ""}, `[{"symbol":"ETHUSD_PERP","algoId":3100001}]`},
+			{http.MethodGet, "/dapi/v1/openOrders", map[string]string{"symbol": ""}, `[{"symbol":"BTCUSD_PERP","orderId":1573346962}]`},
 			{http.MethodDelete, "/dapi/v1/allOpenOrders", map[string]string{"symbol": "BTCUSD_PERP"}, allCancelled},
 			{http.MethodDelete, "/dapi/v1/algoOpenOrders", map[string]string{"symbol": "ETHUSD_PERP"}, allCancelled},
+			{http.MethodDelete, "/dapi/v1/allOpenOrders", map[string]string{"symbol": "ETHUSD_PERP"}, allCancelled},
 		})
 		_, err := ex.CancelAllOrders(t.Context(), &order.Cancel{AssetType: asset.CoinMarginedFutures})
 		require.NoError(t, err, "CancelAllOrders must cancel every symbol's orders and algo orders")
-		assert.Equal(t, 4, sent(), "CancelAllOrders should send every expected request")
+		assert.Equal(t, 5, sent(), "CancelAllOrders should send every expected request")
 	})
 
 	t.Run("options orders of a pair", func(t *testing.T) {
@@ -9451,10 +9455,11 @@ func testCancelAllFuturesOrders(t *testing.T, a asset.Item, endpoint, perpetual,
 	// Only a USDⓈ-M perpetual's symbol lacks its pair's delimiter
 	unlistedPair := strings.Replace(unlisted, "USDT", "_USDT", 1)
 	listThenCancel := func(orders, algoOrders string, cancellations ...venueStep) []venueStep {
-		return append([]venueStep{{openOrders, listingRate, orders}, {openAlgoOrders, listingRate, algoOrders}}, cancellations...)
+		return append([]venueStep{{openAlgoOrders, listingRate, algoOrders}, {openOrders, listingRate, orders}}, cancellations...)
 	}
 	cancelPerpetual, cancelDelivery := venueStep{cancelOrders + perpetual, cancelRate, done}, venueStep{cancelOrders + delivery, cancelRate, done}
 	cancelAlgoPerpetual, cancelAlgoDelivery := venueStep{cancelAlgoOrders + perpetual, cancelRate, done}, venueStep{cancelAlgoOrders + delivery, cancelRate, done}
+	cancelUnlisted, cancelAlgoUnlisted := venueStep{cancelOrders + unlisted, cancelRate, done}, venueStep{cancelAlgoOrders + unlisted, cancelRate, done}
 	for _, tc := range []*struct {
 		name    string
 		pair    currency.Pair
@@ -9464,39 +9469,42 @@ func testCancelAllFuturesOrders(t *testing.T, a asset.Item, endpoint, perpetual,
 	}{
 		{
 			name: "a pair's orders and algo orders", pair: available[1],
-			steps: []venueStep{cancelDelivery, cancelAlgoDelivery},
+			steps: []venueStep{cancelDelivery, cancelAlgoDelivery, cancelDelivery},
 		},
 		{
 			name: "a pair whose orders are refused", pair: available[0],
-			steps: []venueStep{{cancelOrders + perpetual, cancelRate, unknownOrder}, cancelAlgoPerpetual},
-			err:   errAPIResponse, errMsgs: []string{"error cancelling " + available[0].String() + " orders: ", "Unknown order sent."},
+			steps: []venueStep{{cancelOrders + perpetual, cancelRate, outsideWindow}, cancelAlgoPerpetual, cancelPerpetual},
+			err:   errAPIResponse, errMsgs: []string{"error cancelling " + available[0].String() + " orders: ", "outside of the recvWindow."},
 		},
 		{
 			name: "a pair whose algo orders are refused", pair: available[0],
-			steps: []venueStep{cancelPerpetual, {cancelAlgoOrders + perpetual, cancelRate, unknownOrder}},
+			steps: []venueStep{cancelPerpetual, {cancelAlgoOrders + perpetual, cancelRate, unknownOrder}, cancelPerpetual},
 			err:   errAPIResponse, errMsgs: []string{"error cancelling " + available[0].String() + " algo orders: ", "Unknown order sent."},
+		},
+		{
+			name: "a pair with no open order left to cancel", pair: available[0],
+			steps: []venueStep{{cancelOrders + perpetual, cancelRate, unknownOrder}, cancelAlgoPerpetual, {cancelOrders + perpetual, cancelRate, unknownOrder}},
 		},
 		{name: "no open orders", steps: listThenCancel(`[]`, `[]`)},
 		{
-			name: "each symbol with open orders or algo orders once",
+			name: "symbols that each listing repeats",
 			steps: listThenCancel(listed(perpetual, perpetual, delivery, perpetual), listed(unlisted, unlisted, delivery, unlisted),
-				cancelPerpetual, cancelDelivery, venueStep{cancelAlgoOrders + unlisted, cancelRate, done}, cancelAlgoDelivery),
+				cancelPerpetual, cancelDelivery, cancelAlgoUnlisted, cancelAlgoDelivery, cancelUnlisted, cancelDelivery),
 		},
 		{
 			name:  "open orders alone",
-			steps: listThenCancel(listed(unlisted), `[]`, venueStep{cancelOrders + unlisted, cancelRate, done}),
+			steps: listThenCancel(listed(unlisted), `[]`, cancelUnlisted),
 		},
 		{
 			name:  "open algo orders alone",
-			steps: listThenCancel(`[]`, listed(perpetual), cancelAlgoPerpetual),
+			steps: listThenCancel(`[]`, listed(perpetual), cancelAlgoPerpetual, cancelPerpetual),
 		},
 		{
 			name: "refusals of either kind beside cancellations",
 			steps: listThenCancel(listed(perpetual, delivery, unlisted), listed(delivery, perpetual, unlisted),
-				venueStep{cancelOrders + perpetual, cancelRate, unknownOrder}, cancelDelivery,
-				venueStep{cancelOrders + unlisted, cancelRate, outsideWindow},
-				venueStep{cancelAlgoOrders + delivery, cancelRate, outsideWindow}, cancelAlgoPerpetual,
-				venueStep{cancelAlgoOrders + unlisted, cancelRate, unknownOrder}),
+				venueStep{cancelOrders + perpetual, cancelRate, outsideWindow}, cancelDelivery, venueStep{cancelOrders + unlisted, cancelRate, outsideWindow},
+				venueStep{cancelAlgoOrders + delivery, cancelRate, outsideWindow}, cancelAlgoPerpetual, venueStep{cancelAlgoOrders + unlisted, cancelRate, unknownOrder},
+				cancelDelivery, cancelPerpetual, cancelUnlisted),
 			err: errAPIResponse,
 			errMsgs: []string{
 				"error cancelling " + available[0].String() + " orders: ", "error cancelling " + unlistedPair + " orders: ",
@@ -9505,24 +9513,24 @@ func testCancelAllFuturesOrders(t *testing.T, a asset.Item, endpoint, perpetual,
 		},
 		{
 			name:  "a listing of the orders that is refused",
-			steps: listThenCancel(outsideWindow, listed(unlisted), cancelPerpetual, cancelDelivery, venueStep{cancelAlgoOrders + unlisted, cancelRate, done}),
+			steps: listThenCancel(outsideWindow, listed(unlisted), cancelPerpetual, cancelDelivery, cancelAlgoUnlisted, cancelUnlisted),
 			err:   errAPIResponse, errMsgs: []string{"error listing the open orders: ", "outside of the recvWindow."},
 		},
 		{
 			name:  "a listing of the algo orders that is refused",
-			steps: listThenCancel(listed(perpetual), outsideWindow, cancelPerpetual, cancelAlgoPerpetual, cancelAlgoDelivery),
+			steps: listThenCancel(listed(perpetual), outsideWindow, cancelPerpetual, cancelAlgoPerpetual, cancelAlgoDelivery, cancelPerpetual, cancelDelivery),
 			err:   errAPIResponse, errMsgs: []string{"error listing the open algo orders: ", "outside of the recvWindow."},
 		},
 		{
 			name:  "both listings refused, each with an error of its own",
-			steps: listThenCancel(invalidSymbol, outsideWindow, cancelPerpetual, cancelDelivery, cancelAlgoPerpetual, cancelAlgoDelivery),
+			steps: listThenCancel(invalidSymbol, outsideWindow, cancelPerpetual, cancelDelivery, cancelAlgoPerpetual, cancelAlgoDelivery, cancelPerpetual, cancelDelivery),
 			err:   currency.ErrPairNotFound, errMsgs: []string{"error listing the open orders: ", "error listing the open algo orders: ", "outside of the recvWindow."},
 		},
 		{
 			name: "both listings that fail and the first pair's cancellations that are refused",
 			steps: listThenCancel(outsideWindow, listed("BT"),
-				venueStep{cancelOrders + perpetual, cancelRate, unknownOrder}, cancelDelivery,
-				venueStep{cancelAlgoOrders + perpetual, cancelRate, unknownOrder}, cancelAlgoDelivery),
+				venueStep{cancelOrders + perpetual, cancelRate, outsideWindow}, cancelDelivery,
+				venueStep{cancelAlgoOrders + perpetual, cancelRate, unknownOrder}, cancelAlgoDelivery, cancelPerpetual, cancelDelivery),
 			err: currency.ErrCreatingPair,
 			errMsgs: []string{
 				"error listing the open orders: ", "error listing the open algo orders: ", "outside of the recvWindow.",
@@ -9531,12 +9539,12 @@ func testCancelAllFuturesOrders(t *testing.T, a asset.Item, endpoint, perpetual,
 		},
 		{
 			name:  "an order's symbol too short to name a pair",
-			steps: listThenCancel(listed(perpetual, "BT"), listed(perpetual), cancelPerpetual, cancelDelivery, cancelAlgoPerpetual),
+			steps: listThenCancel(listed(perpetual, "BT"), listed(perpetual), cancelPerpetual, cancelDelivery, cancelAlgoPerpetual, cancelPerpetual),
 			err:   currency.ErrCreatingPair, errMsgs: []string{"error listing the open orders: "},
 		},
 		{
 			name:  "an algo order's symbol too short to name a pair",
-			steps: listThenCancel(listed(perpetual), listed(perpetual, "BT"), cancelPerpetual, cancelAlgoPerpetual, cancelAlgoDelivery),
+			steps: listThenCancel(listed(perpetual), listed(perpetual, "BT"), cancelPerpetual, cancelAlgoPerpetual, cancelAlgoDelivery, cancelPerpetual, cancelDelivery),
 			err:   currency.ErrCreatingPair, errMsgs: []string{"error listing the open algo orders: "},
 		},
 	} {
@@ -9563,11 +9571,113 @@ func testCancelAllFuturesOrders(t *testing.T, a asset.Item, endpoint, perpetual,
 	t.Run("cancel pool behind queued requests", func(t *testing.T) {
 		t.Parallel()
 		ctx, ex := newVenueStepsExchange(t, false,
-			venueStep{openOrders, openOrdersRate, listed(perpetual)}, venueStep{openAlgoOrders, openAlgoOrdersRate, listed(perpetual)},
-			venueStep{cancelOrders + perpetual, cancelRate, done}, venueStep{cancelAlgoOrders + perpetual, cancelRate, done})
+			venueStep{openAlgoOrders, openAlgoOrdersRate, listed(perpetual)}, venueStep{openOrders, openOrdersRate, listed(perpetual)},
+			cancelPerpetual, cancelAlgoPerpetual, cancelPerpetual)
 		exhaustRateLimit(t, ex, listingRate)
 		require.NoError(t, cancelAll(ctx, ex, currency.EMPTYPAIR), "the cancellation must not wait for the cancel pool to list the open orders")
 	})
+
+	for _, tc := range []struct {
+		name string
+		pair currency.Pair
+	}{
+		{name: "an algo order that triggers before one of the requests"},
+		{name: "a pair's algo order that triggers before one of the requests", pair: available[0]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			for trigger, requests := 1, 1; trigger <= requests; trigger++ {
+				var mu sync.Mutex
+				algo, ordinary, sent := true, false, 0
+				ex := newTradingTestExchange(t, func(w http.ResponseWriter, r *http.Request) {
+					mu.Lock()
+					defer mu.Unlock()
+					sent++
+					if sent == trigger && algo {
+						algo, ordinary = false, true
+					}
+					reply := "[]"
+					switch {
+					case strings.HasSuffix(r.URL.Path, "/openAlgoOrders") && algo, strings.HasSuffix(r.URL.Path, "/openOrders") && ordinary:
+						reply = listed(perpetual)
+					case strings.HasSuffix(r.URL.Path, "/algoOpenOrders"):
+						algo, reply = false, done
+					case strings.HasSuffix(r.URL.Path, "/allOpenOrders"):
+						ordinary, reply = false, done
+					}
+					_, err := w.Write([]byte(reply))
+					assert.NoError(t, err, "Write should not error")
+				})
+				require.NoError(t, cancelAll(t.Context(), ex, tc.pair), "the cancellation must not error")
+				mu.Lock()
+				assert.Falsef(t, algo || ordinary, "the order that it places before request %d of %d should not stay open", trigger, sent)
+				requests = sent
+				mu.Unlock()
+			}
+		})
+	}
+}
+
+func TestCancelFuturesPairs(t *testing.T) {
+	t.Parallel()
+	btc, eth, xrp := currency.NewBTCUSDT(), currency.NewPair(currency.ETH, currency.USDT), currency.NewPair(currency.XRP, currency.USDT)
+	listErr, connectionFailure, timeout := errors.New("listing refused"), errors.New("connection reset"), errors.New("request timed out")
+	unknownOrder := &APIError{Code: -2011, Message: "Unknown order sent."}
+	type cancellation struct {
+		orders string
+		err    error
+	}
+	for _, tc := range []struct {
+		name                  string
+		orderPairs, algoPairs currency.Pairs
+		listErr               error
+		cancellations         []cancellation
+		msg                   string // "" when it should not error
+	}{
+		{name: "no pairs"},
+		{name: "no pairs after a failed listing", listErr: listErr, msg: "listing refused"},
+		{
+			name: "pairs of either kind", orderPairs: currency.Pairs{btc, eth}, algoPairs: currency.Pairs{xrp, btc},
+			cancellations: []cancellation{{"BTCUSDT orders", nil}, {"ETHUSDT orders", nil}, {"XRPUSDT algo orders", nil}, {"BTCUSDT algo orders", nil}, {"XRPUSDT orders", nil}, {"BTCUSDT orders", nil}},
+		},
+		{
+			name: "no open order left to cancel", orderPairs: currency.Pairs{btc}, algoPairs: currency.Pairs{btc},
+			cancellations: []cancellation{{"BTCUSDT orders", unknownOrder}, {"BTCUSDT algo orders", nil}, {"BTCUSDT orders", unknownOrder}},
+		},
+		{
+			name: "failures", orderPairs: currency.Pairs{btc, eth}, algoPairs: currency.Pairs{xrp, btc}, listErr: listErr,
+			cancellations: []cancellation{{"BTCUSDT orders", connectionFailure}, {"ETHUSDT orders", nil}, {"XRPUSDT algo orders", unknownOrder}, {"BTCUSDT algo orders", nil}, {"XRPUSDT orders", timeout}, {"BTCUSDT orders", nil}},
+			msg:           "listing refused, error cancelling BTCUSDT orders: connection reset, error cancelling XRPUSDT algo orders: API error response: code -2011 msg Unknown order sent., error cancelling XRPUSDT orders: request timed out",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var sent []cancellation
+			cancel := func(kind string) func(context.Context, currency.Pair) error {
+				return func(_ context.Context, p currency.Pair) error {
+					c := cancellation{orders: p.String() + " " + kind}
+					if len(sent) < len(tc.cancellations) {
+						c.err = tc.cancellations[len(sent)].err
+					}
+					sent = append(sent, c)
+					return c.err
+				}
+			}
+			err := cancelFuturesPairs(t.Context(), tc.orderPairs, tc.algoPairs, tc.listErr, cancel("orders"), cancel("algo orders"))
+			assert.Equal(t, tc.cancellations, sent, "cancelFuturesPairs should cancel the orders, the algo orders, then any orders that those have placed")
+			if tc.msg == "" {
+				assert.NoError(t, err, "cancelFuturesPairs should not error")
+				return
+			}
+			assert.EqualError(t, err, tc.msg, "cancelFuturesPairs should add each failure to the listing's")
+			assert.ErrorIs(t, err, tc.listErr, "cancelFuturesPairs should keep the listing's error")
+			for _, c := range tc.cancellations {
+				if c.err != nil {
+					assert.ErrorIs(t, err, c.err, "cancelFuturesPairs should return each cause")
+				}
+			}
+		})
+	}
 }
 
 func TestCancelAllUSDTMarginedOrders(t *testing.T) {
@@ -13623,18 +13733,20 @@ func TestCoinMarginedAlgoOrders(t *testing.T) {
 	t.Run("CancelAllOrders", func(t *testing.T) {
 		t.Parallel()
 		ex, sent := newCancelStepsExchange(t, []cancelStep{
-			{http.MethodGet, "/dapi/v1/openOrders", map[string]string{"symbol": ""}, `[{"symbol":"BTCUSD_PERP","orderId":1573346962}]`},
 			{http.MethodGet, "/dapi/v1/openAlgoOrders", map[string]string{"symbol": ""}, `[{"symbol":"BTCUSD_PERP","algoId":3100001}]`},
+			{http.MethodGet, "/dapi/v1/openOrders", map[string]string{"symbol": ""}, `[{"symbol":"BTCUSD_PERP","orderId":1573346962}]`},
 			{http.MethodDelete, "/dapi/v1/allOpenOrders", map[string]string{"symbol": "BTCUSD_PERP"}, allCancelled},
 			{http.MethodDelete, "/dapi/v1/algoOpenOrders", map[string]string{"symbol": "BTCUSD_PERP"}, allCancelled},
 			{http.MethodDelete, "/dapi/v1/allOpenOrders", map[string]string{"symbol": "BTCUSD_PERP"}, allCancelled},
+			{http.MethodDelete, "/dapi/v1/allOpenOrders", map[string]string{"symbol": "BTCUSD_PERP"}, allCancelled},
 			{http.MethodDelete, "/dapi/v1/algoOpenOrders", map[string]string{"symbol": "BTCUSD_PERP"}, allCancelled},
+			{http.MethodDelete, "/dapi/v1/allOpenOrders", map[string]string{"symbol": "BTCUSD_PERP"}, allCancelled},
 		})
 		_, err := ex.CancelAllOrders(t.Context(), &order.Cancel{AssetType: asset.CoinMarginedFutures})
 		require.NoError(t, err, "CancelAllOrders must cancel every symbol's orders and algo orders")
 		_, err = ex.CancelAllOrders(t.Context(), &order.Cancel{AssetType: asset.CoinMarginedFutures, Pair: pair})
 		require.NoError(t, err, "CancelAllOrders must cancel a pair's orders and algo orders")
-		assert.Equal(t, 6, sent(), "CancelAllOrders should send every expected request")
+		assert.Equal(t, 8, sent(), "CancelAllOrders should send every expected request")
 	})
 
 	t.Run("GetOrderInfo", func(t *testing.T) {
@@ -18390,7 +18502,7 @@ func TestGetRecentTrades(t *testing.T) {
 			},
 		},
 		{
-			// COIN-M quantities count contracts, so the amounts are the base asset quantities
+			// The amounts count contracts, not the base asset quantities
 			a: asset.CoinMarginedFutures,
 			exp: []trade.Data{
 				{TID: "1106358704", Exchange: e.Name, CurrencyPair: coinmPair, Side: order.Sell, Price: 71627.2, Amount: 5, Timestamp: time.UnixMilli(1773844786716)},
@@ -22921,9 +23033,9 @@ func TestCallsKeepOneAccount(t *testing.T) {
 		}},
 		{name: "CancelAllOrders, spot", websocketAPI: true, replies: []string{`[{"symbol":"BTCUSDT"}]`, `[]`}, call: cancelAll(asset.Spot, currency.EMPTYPAIR)},
 		{name: "CancelAllOrders, margin", replies: []string{`[{"symbol":"BTCUSDT"}]`, `[]`, `{"assets":[{"symbol":"BTCUSDT","enabled":true}]}`, `[]`}, call: cancelAll(asset.Margin, currency.EMPTYPAIR)},
-		{name: "CancelAllOrders, USDⓈ-M", replies: []string{`{"code":200}`, `{"code":"200"}`}, call: cancelAll(usdtm, pairs[0])},
-		{name: "CancelAllOrders, every USDⓈ-M symbol", replies: []string{`[{"symbol":"BTCUSDT"}]`, `[{"symbol":"BTCUSDT"}]`, `{"code":200}`, `{"code":"200"}`}, call: cancelAll(usdtm, currency.EMPTYPAIR)},
-		{name: "CancelAllOrders, COIN-M", replies: []string{`{"code":200}`, `{"code":"200"}`}, call: cancelAll(asset.CoinMarginedFutures, coinm)},
+		{name: "CancelAllOrders, USDⓈ-M", replies: []string{`{"code":200}`, `{"code":"200"}`, `{"code":200}`}, call: cancelAll(usdtm, pairs[0])},
+		{name: "CancelAllOrders, every USDⓈ-M symbol", replies: []string{`[{"symbol":"BTCUSDT"}]`, `[{"symbol":"BTCUSDT"}]`, `{"code":200}`, `{"code":"200"}`, `{"code":200}`}, call: cancelAll(usdtm, currency.EMPTYPAIR)},
+		{name: "CancelAllOrders, COIN-M", replies: []string{`{"code":200}`, `{"code":"200"}`, `{"code":200}`}, call: cancelAll(asset.CoinMarginedFutures, coinm)},
 		{name: "CancelAllOrders, options", replies: []string{`[{"symbol":"BTC-261225-100000-C"}]`, `{"code":0}`}, call: cancelAll(asset.Options, currency.EMPTYPAIR)},
 		{name: "GetOrderInfo", websocketAPI: true, replies: []string{`{"symbol":"BTCUSDT","orderId":100}`, `{"symbol":"ETHUSDT"}`}, call: func(ctx context.Context, ex *Exchange) error {
 			_, err := ex.GetOrderInfo(ctx, "100", pairs[0], asset.Spot)

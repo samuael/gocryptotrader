@@ -4777,6 +4777,22 @@ func TestRetryUserData(t *testing.T) {
 		}
 	})
 
+	t.Run("waits five seconds by default", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			ex := newDerivativesTestExchange(t)
+			start := time.Now()
+			var waited time.Duration
+			ex.retryUserData(t.Context(), newFakeRetryConnection(), new(subscription.Subscription), a, false, false, func(context.Context) (bool, error) {
+				waited = time.Since(start)
+				return true, nil
+			})
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			assert.Equal(t, 5*time.Second, waited, "the retry should wait five seconds before its attempt")
+		})
+	})
+
 	t.Run("subscriptions are tried again apart", func(t *testing.T) {
 		t.Parallel()
 		ex := newDerivativesTestExchange(t)
